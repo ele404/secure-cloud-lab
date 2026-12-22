@@ -1,0 +1,57 @@
+# Esegue aws-security-audit contro l'account del lab usando OIDC (nessuna chiave fissa).
+# Prerequisiti: aver applicato terraform/bootstrap e messo l'ARN del ruolo nel
+# secret del repository AWS_AUDIT_ROLE_ARN.
+name: Security audit
+
+on:
+  workflow_dispatch: # avvio manuale dalla scheda Actions
+  schedule:
+    - cron: "0 6 * * 1" # ogni lunedi' mattina
+
+permissions:
+  id-token: write # necessario per ottenere il token OIDC
+  contents: read
+
+jobs:
+  audit:
+    # il lunedi' parte solo se la variabile del repo AUDIT_SCHEDULE vale "on": senza il
+    # bootstrap su AWS fallirebbe ogni settimana. A mano si puo' lanciare sempre.
+    if: github.event_name == 'workflow_dispatch' || vars.AUDIT_SCHEDULE == 'on'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Configure AWS credentials via OIDC
+        # Nessuna access key: il ruolo viene assunto con il token OIDC del workflow.
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_AUDIT_ROLE_ARN }}
+          aws-region: eu-west-1
+
+      - name: Get the audit tool
+        # clone anonimo: aws-security-audit deve essere pubblico
+        run: |
+          pip install boto3
+          git clone --depth 1 https://github.com/ele404/aws-security-audit.git
+
+      - name: Run the audit
+        # Codici di uscita di aws-security-audit: 0 pulito, 1 findings HIGH/CRITICAL,
+        # 3 alcuni controlli non riusciti. In tutti e tre il report c'e': il job resta
+        # verde e il report diventa un artefatto. 2 = l'audit non e' partito (connessione
+        # o uso): li' il job deve fallire, altrimenti un errore passerebbe per "tutto ok".
+        # Per far bloccare il job anche sui findings HIGH, aggiungi 1 alla condizione.
+        run: |
+          cd aws-security-audit
+          set +e
+          python -m aws_audit all --region eu-west-1 -o ../audit-report.json
+          code=$?
+          set -e
+          echo "aws-security-audit exit code: $code"
+          if [ "$code" -eq 2 ]; then exit 2; fi
+
+      - name: Upload the report
+        uses: actions/upload-artifact@v7
+        with:
+          name: audit-report
+          path: audit-report.json
+          if-no-files-found: error

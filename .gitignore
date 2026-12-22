@@ -1,0 +1,12 @@
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+*.tfvars
+!*.tfvars.example
+before.json
+after.json
+audit-report.json
+diff.md
+__pycache__/
+*.pyc
