@@ -11,8 +11,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import compare  # noqa: E402
 
 
-def report(score, rating, findings):
-    return {"risk_score": score, "risk_rating": rating, "findings": findings}
+def report(score, rating, findings, **extra):
+    return {"risk_score": score, "risk_rating": rating, "findings": findings,
+            "services": ["s3", "ec2", "iam"], "errors": [], **extra}
 
 
 def finding(service, resource, severity, title, region="global"):
@@ -118,18 +119,86 @@ class MalformedInputTests(unittest.TestCase):
             json.dump(data, handle)
         return path
 
-    def test_not_a_report(self):
+    def test_invalid_reports_are_refused(self):
+        # SCL-01: un report incompleto non deve passare per "tutto corretto"
+        no_errors, no_services, no_score = (report(0, "Clean", []) for _ in range(3))
+        del no_errors["errors"], no_services["services"], no_score["risk_score"]
+        bad = [{}, None, [1, 2], "text", {"findings": None}, {"findings": "x"}, no_errors, no_services, no_score,
+               report(0, "Clean", None), report(0, "Clean", ["junk"]), report(0, "Clean", [{}]),
+               report(0, "Clean", [finding("s3", "b", "low", 7)]), report(0, "Clean", [], services=[]),
+               report("0", "Clean", []), report(True, "Clean", []), report(float("nan"), "Clean", []),
+               report(-1, "Clean", []), report(101, "Clean", []), report(0, "Clean", [], errors=None)]
         with tempfile.TemporaryDirectory() as folder:
-            for data in ([1, 2], {"findings": "x"}, "text"):
-                with self.subTest(data=data):
-                    path = self.write(folder, "x.json", data)
-                    code, _out, err = self.run_main([path, path])
-                    self.assertEqual(code, 2)
-                    self.assertIn("is not an aws-security-audit JSON report", err)
+            before, md = self.write(folder, "before.json", BEFORE), os.path.join(folder, "diff.md")
+            for data in bad:
+                for pair in ((before, "x"), ("x", before)):
+                    with self.subTest(data=data, order=pair):
+                        path = self.write(folder, "x.json", data)
+                        argv = [path if p == "x" else p for p in pair]
+                        code, out, err = self.run_main([*argv, "--markdown", md])
+                        self.assertEqual((code, out), (2, ""))
+                        self.assertIn("is not a complete aws-security-audit JSON report", err)
+                        self.assertFalse(os.path.exists(md))
 
-    def test_non_dict_findings_are_ignored(self):
-        before = report(10, "Low", ["junk", finding("s3", "b", "low", "x")])
-        self.assertEqual(len(compare.compare(before, report(0, "Clean", []))["fixed"]), 1)
+    def test_truncated_json(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "x.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write('{"findings": [')
+            self.assertEqual(self.run_main([path, path])[0], 2)
+
+    def test_complete_and_empty_report_is_accepted(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, _err = self.run_main([self.write(folder, "b.json", BEFORE),
+                                             self.write(folder, "a.json", report(0, "Clean", []))])
+        self.assertEqual(code, 0)
+        self.assertIn("Fixed:         3", out)
+
+    def test_different_scope_is_not_comparable(self):
+        base = {"account": "111122223333", "regions": ["eu-west-1"], "min_severity": "INFO"}
+        with tempfile.TemporaryDirectory() as folder:
+            before = self.write(folder, "b.json", report(100, "Critical", BEFORE["findings"], **base))
+            for change in ({"account": "999988887777"}, {"services": ["s3"]}, {"regions": ["us-east-1"]},
+                           {"min_severity": "HIGH"}):
+                with self.subTest(change=change):
+                    after = self.write(folder, "a.json", report(0, "Clean", [], **{**base, **change}))
+                    code, out, err = self.run_main([before, after])
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertIn("cannot be compared", err)
+                    self.assertIn(next(iter(change)), err)
+
+    def test_older_report_without_regions_gets_a_note(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.write(folder, "b.json", {**BEFORE, "account": "111122223333"})
+            code, _out, err = self.run_main([path, path])
+        self.assertEqual(code, 0)
+        self.assertIn("do not record regions, min_severity", err)
+
+    def test_later_scan_with_errors_proves_nothing_fixed(self):
+        after = report(0, "Clean", [], errors=["ec2:DescribeSecurityGroups in eu-west-1: AccessDenied"])
+        with tempfile.TemporaryDirectory() as folder:
+            md = os.path.join(folder, "diff.md")
+            code, out, err = self.run_main([self.write(folder, "b.json", BEFORE),
+                                            self.write(folder, "a.json", after), "--markdown", md])
+            with open(md, encoding="utf-8") as handle:
+                markdown = handle.read()
+        self.assertEqual(code, 3)
+        self.assertIn("Fixed:         0", out)
+        self.assertIn("Not verified:  3", out)
+        self.assertIn("## Not verified (3)", markdown)
+        self.assertIn("1 check(s) failed", err)
+
+    def test_same_title_twice_on_one_resource(self):
+        # due porte aperte sullo stesso security group: chiuderne una e' una correzione, non zero
+        ssh = dict(finding("ec2", "sg-1", "high", "Sensitive port open"), detail="TCP 22")
+        rdp = dict(finding("ec2", "sg-1", "high", "Sensitive port open"), detail="TCP 3389")
+        result = compare.compare(report(40, "x", [ssh, rdp]), report(20, "x", [rdp]))
+        self.assertEqual([f["detail"] for f in result["fixed"]], ["TCP 22"])
+        self.assertEqual([f["detail"] for f in result["still_present"]], ["TCP 3389"])
+        # dettaglio che cambia da solo (l'eta' di una chiave): stesso finding
+        old, new = (dict(finding("iam", "bob", "medium", "Old key"), detail=d) for d in ("91 days", "98 days"))
+        result = compare.compare(report(5, "x", [old]), report(5, "x", [new]))
+        self.assertEqual((len(result["fixed"]), len(result["still_present"]), len(result["new"])), (0, 1, 0))
 
     def test_unwritable_markdown(self):
         with tempfile.TemporaryDirectory() as folder:

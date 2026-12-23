@@ -15,17 +15,62 @@ import argparse
 import json
 import re
 import sys
+from collections import defaultdict
 
 SEVERITIES = ["critical", "high", "medium", "low", "info"]
+
+
+def problem(data):
+    """Che cosa manca perche' data sia un report intero, o None. Un report senza findings e
+    uno senza la chiave "findings" sono cose opposte: il primo dice "pulito", il secondo non
+    dice niente, e trattarli allo stesso modo farebbe sembrare corretto tutto."""
+    if not isinstance(data, dict):
+        return "it is not a JSON object"
+    findings = data.get("findings")
+    if not isinstance(findings, list):
+        return "no list of findings"
+    for number, item in enumerate(findings, 1):
+        if not isinstance(item, dict) or not all(
+                isinstance(item.get(k), str) and item[k] for k in ("service", "resource", "severity", "title")):
+            return f"finding {number} has no service, resource, severity or title"
+    score = data.get("risk_score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 100:
+        return "no risk_score between 0 and 100"
+    # servizi controllati e controlli falliti: senza, non si sa se la scansione e' completa
+    if not isinstance(data.get("services"), list) or not data["services"]:
+        return "no list of the services checked"
+    if not isinstance(data.get("errors"), list):
+        return "no list of the checks that failed"
+    return None
 
 
 def load(path):
     with open(path, encoding="utf-8") as handle:
         data = json.load(handle)
-    # Deve essere un report di aws-security-audit: un oggetto con una lista "findings".
-    if not isinstance(data, dict) or not isinstance(data.get("findings", []), list):
-        raise ValueError(f"{path} is not an aws-security-audit JSON report")
+    reason = problem(data)
+    if reason:
+        raise ValueError(f"{path} is not a complete aws-security-audit JSON report: {reason}")
     return data
+
+
+SCOPE_FIELDS = ("account", "services", "regions", "min_severity")
+
+
+def _comparable(value):
+    return sorted(map(str, value)) if isinstance(value, list) else str(value)
+
+
+def scope_problems(before, after):
+    """(campi diversi, campi che uno dei due non riporta). Con uno scope diverso un finding
+    sparisce perche' non e' stato cercato, non perche' e' stato corretto."""
+    different, unknown = [], []
+    for field in SCOPE_FIELDS:
+        values = [before.get(field), after.get(field)]
+        if None in values:
+            unknown.append(field)
+        elif _comparable(values[0]) != _comparable(values[1]):
+            different.append(field)
+    return different, unknown
 
 
 def term_safe(text, keep_newlines=False):
@@ -52,22 +97,38 @@ def finding_key(finding):
 
 
 def index(report):
-    return {finding_key(f): f for f in report.get("findings", []) if isinstance(f, dict)}
+    """Findings raggruppati per chiave: la stessa risorsa puo' averne due con lo stesso
+    titolo (due porte aperte sullo stesso security group)."""
+    groups = defaultdict(list)
+    for finding in report["findings"]:
+        groups[finding_key(finding)].append(finding)
+    return groups
 
 
 def compare(before, after):
     before_idx, after_idx = index(before), index(after)
-    before_keys, after_keys = set(before_idx), set(after_idx)
-
-    fixed = [before_idx[k] for k in sorted(before_keys - after_keys)]
-    still = [after_idx[k] for k in sorted(before_keys & after_keys)]
-    new = [after_idx[k] for k in sorted(after_keys - before_keys)]
+    gone, still, new = [], [], []
+    for key in sorted(set(before_idx) | set(after_idx)):
+        old, now = list(before_idx.get(key, [])), list(after_idx.get(key, []))
+        # prima quelli identici, poi quelli con il solo dettaglio cambiato (l'eta' di una chiave)
+        for same_detail in (True, False):
+            for item in list(now):
+                match = next((o for o in old if not same_detail or o.get("detail") == item.get("detail")), None)
+                if match is not None:
+                    old.remove(match)
+                    now.remove(item)
+                    still.append(item)
+        gone += old
+        new += now
+    # se la seconda scansione ha avuto errori, "non c'e' piu'" non vuol dire "corretto"
+    incomplete = bool(after.get("errors"))
+    fixed, not_verified = ([], gone) if incomplete else (gone, [])
     return {
-        "before_score": before.get("risk_score", 0),
-        "after_score": after.get("risk_score", 0),
+        "before_score": before["risk_score"],
+        "after_score": after["risk_score"],
         "before_rating": before.get("risk_rating", "?"),
         "after_rating": after.get("risk_rating", "?"),
-        "fixed": fixed, "still_present": still, "new": new,
+        "fixed": fixed, "still_present": still, "new": new, "not_verified": not_verified,
     }
 
 
@@ -90,9 +151,11 @@ def render_text(result):
     lines.append(f"Fixed:         {len(result['fixed'])}")
     lines.append(f"Still present: {len(result['still_present'])}")
     lines.append(f"New:           {len(result['new'])}")
+    if result["not_verified"]:
+        lines.append(f"Not verified:  {len(result['not_verified'])}")
 
     for label, findings in (("FIXED", result["fixed"]), ("STILL PRESENT", result["still_present"]),
-                            ("NEW", result["new"])):
+                            ("NEW", result["new"]), ("NOT VERIFIED", result["not_verified"])):
         if findings:
             lines.append("")
             lines.append(f"== {label} ==")
@@ -120,8 +183,11 @@ def render_markdown(result):
              f"- Fixed: {len(result['fixed'])}",
              f"- Still present: {len(result['still_present'])}",
              f"- New: {len(result['new'])}", ""]
-    for label, findings in (("Fixed", result["fixed"]), ("Still present", result["still_present"]),
-                            ("New", result["new"])):
+    sections = [("Fixed", result["fixed"]), ("Still present", result["still_present"]), ("New", result["new"])]
+    if result["not_verified"]:
+        lines.insert(-1, f"- Not verified, because the later scan had errors: {len(result['not_verified'])}")
+        sections.append(("Not verified", result["not_verified"]))
+    for label, findings in sections:
         lines += [f"## {label} ({len(findings)})", ""]
         if findings:
             lines += ["| Severity | Service | Resource | Finding |", "|---|---|---|---|"]
@@ -148,13 +214,24 @@ def build_parser():
 
 
 def main(argv=None, out=sys.stdout, err=sys.stderr):
-    """Codici di uscita: 0 ok, 2 file illeggibile, 1 nuovi findings con --fail-on-new."""
+    """Codici di uscita: 0 ok, 1 nuovi findings con --fail-on-new, 2 report illeggibile,
+    incompleto o non confrontabile, 3 la seconda scansione ha avuto errori."""
     args = build_parser().parse_args(argv)
     try:
         before, after = load(args.before), load(args.after)
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=err)
         return 2
+
+    different, unknown = scope_problems(before, after)
+    if different:
+        print(f"Error: the two reports cannot be compared: different {', '.join(different)}", file=err)
+        return 2
+    if unknown:
+        print(f"[!] The reports do not record {', '.join(unknown)}: check that both scans used the same.", file=err)
+    for name, data in ((args.before, before), (args.after, after)):
+        if data["errors"]:
+            print(f"[!] {name}: {len(data['errors'])} check(s) failed, so findings may be missing.", file=err)
 
     result = compare(before, after)
     out.write(render_text(result))
@@ -170,7 +247,7 @@ def main(argv=None, out=sys.stdout, err=sys.stderr):
     if args.fail_on_new and result["new"]:
         print(f"[!] {len(result['new'])} new finding(s) appeared.", file=err)
         return 1
-    return 0
+    return 3 if after["errors"] else 0
 
 
 if __name__ == "__main__":
