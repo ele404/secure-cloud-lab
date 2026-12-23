@@ -20,6 +20,7 @@ The role gets only the AWS-managed `SecurityAudit` policy (read-only).
 
 - No access key to store, rotate or leak.
 - Credentials last minutes, not forever, and are scoped to one repository and one branch (`main` by default): the trust policy checks the token's `sub` claim with `StringEquals` on `repo:OWNER/NAME:ref:refs/heads/main`, so another branch or a pull request cannot assume the role.
+- Any step of a job with `id-token: write` can ask for the token, so downloads happen in a separate job without that permission.
 - One-time setup is more involved (the bootstrap step), and you must put the role ARN in a repository secret.
 - If the repo name changes, the trust policy must be updated.
 

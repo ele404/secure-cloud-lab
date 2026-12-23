@@ -4,9 +4,10 @@
 .terraform.lock.hcl
 *.tfvars
 !*.tfvars.example
-before.json
-after.json
-audit-report.json
-diff.md
+# report dell'audit e confronti: elencano i punti deboli di un account vero
+*.json
+diff*.md
+*.tfplan
+/private/
 __pycache__/
 *.pyc

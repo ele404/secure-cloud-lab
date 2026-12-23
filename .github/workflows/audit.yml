@@ -1,6 +1,11 @@
 # Esegue aws-security-audit contro l'account del lab usando OIDC (nessuna chiave fissa).
 # Prerequisiti: aver applicato terraform/bootstrap e messo l'ARN del ruolo nel
 # secret del repository AWS_AUDIT_ROLE_ARN.
+#
+# Due job separati. "prepare" scarica codice e dipendenze ma non puo' chiedere un token AWS;
+# "audit" puo' chiederlo ma non scarica nulla da internet: installa solo cio' che "prepare" ha
+# gia' verificato (commit fisso per il tool, hash per i pacchetti). Il permesso id-token vale
+# per tutto il job, quindi mettere il login "dopo" nello stesso job non basterebbe.
 name: Security audit
 
 on:
@@ -9,49 +14,99 @@ on:
     - cron: "0 6 * * 1" # ogni lunedi' mattina
 
 permissions:
-  id-token: write # necessario per ottenere il token OIDC
   contents: read
 
 jobs:
-  audit:
+  prepare:
     # il lunedi' parte solo se la variabile del repo AUDIT_SCHEDULE vale "on": senza il
     # bootstrap su AWS fallirebbe ogni settimana. A mano si puo' lanciare sempre.
     if: github.event_name == 'workflow_dispatch' || vars.AUDIT_SCHEDULE == 'on'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Get the audit tool at a reviewed commit
+        # Dependabot non aggiorna questo ref: si cambia a mano, dopo aver letto le modifiche.
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ele404/aws-security-audit
+          ref: a68e77cbed37de18f05a2d40cfed70fe08c7c12b
+          path: bundle/aws-security-audit
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - name: Download the dependencies, checking their hashes
+        run: |
+          cp .github/requirements-audit.txt bundle/requirements.txt
+          pip download --require-hashes --only-binary :all: -d bundle/wheels -r bundle/requirements.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit-tool
+          path: bundle
+          retention-days: 1
+
+  audit:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # necessario per ottenere il token OIDC
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: audit-tool
+          path: bundle
+
+      - name: Install offline, from the files already checked
+        run: pip install --no-index --find-links bundle/wheels --require-hashes -r bundle/requirements.txt
 
       - name: Configure AWS credentials via OIDC
         # Nessuna access key: il ruolo viene assunto con il token OIDC del workflow.
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_AUDIT_ROLE_ARN }}
           aws-region: eu-west-1
-
-      - name: Get the audit tool
-        # clone anonimo: aws-security-audit deve essere pubblico
-        run: |
-          pip install boto3
-          git clone --depth 1 https://github.com/ele404/aws-security-audit.git
+          role-duration-seconds: 900 # il minimo: l'audit dura pochi minuti
+          mask-aws-account-id: true
 
       - name: Run the audit
         # Codici di uscita di aws-security-audit: 0 pulito, 1 findings HIGH/CRITICAL,
-        # 3 alcuni controlli non riusciti. In tutti e tre il report c'e': il job resta
-        # verde e il report diventa un artefatto. 2 = l'audit non e' partito (connessione
-        # o uso): li' il job deve fallire, altrimenti un errore passerebbe per "tutto ok".
-        # Per far bloccare il job anche sui findings HIGH, aggiungi 1 alla condizione.
+        # 3 alcuni controlli non riusciti. In tutti e tre il report c'e' e il job resta verde.
+        # Qualunque altro codice e' un audit fallito e il job deve essere rosso. Anche un crash
+        # di Python esce con 1: per questo ci_summary.py controlla che il report sia completo.
+        # L'output del tool elenca account e risorse, e i log di un repo pubblico li legge
+        # chiunque: qui si stampano solo i conteggi.
+        # Per far bloccare il job anche sui findings HIGH, togli 1 dalla condizione.
         run: |
-          cd aws-security-audit
           set +e
-          python -m aws_audit all --region eu-west-1 -o ../audit-report.json
+          PYTHONPATH=bundle/aws-security-audit python -m aws_audit all --region eu-west-1 -o audit-report.json > /dev/null
           code=$?
           set -e
           echo "aws-security-audit exit code: $code"
-          if [ "$code" -eq 2 ]; then exit 2; fi
+          case "$code" in 0|1|3) ;; *) exit "$code" ;; esac
+          python scripts/ci_summary.py audit-report.json
 
       - name: Upload the report
-        uses: actions/upload-artifact@v7
+        # Gli artefatti di un repo pubblico li scarica chiunque abbia un account GitHub, e
+        # questo e' l'elenco dei punti deboli dell'account: si carica solo se il repo e' privato.
+        if: github.event.repository.private == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: audit-report
           path: audit-report.json
           if-no-files-found: error
+          retention-days: 7

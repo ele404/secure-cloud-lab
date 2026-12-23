@@ -18,6 +18,8 @@ terraform apply -var 'github_repo=ele404/secure-cloud-lab'
 
 Copy the `role_arn` output into the repository as the secret `AWS_AUDIT_ROLE_ARN`. This lets the GitHub Actions workflow run the audit without any access key (ADR 0001).
 
+The tool is taken at the commit written in `ref:` in `.github/workflows/audit.yml`. Update it by hand when aws-security-audit changes, after reading the changes.
+
 Start the workflow by hand from the Actions tab. For the weekly run as well, set the repository variable `AUDIT_SCHEDULE` to `on`. The workflow clones `aws-security-audit` without credentials, so that repository must be public.
 
 ## 2. Build the insecure environment
@@ -63,7 +65,7 @@ The SSH and bucket findings are gone. The account-level Block Public Access find
 python3 /path/to/secure-cloud-lab/scripts/compare.py before.json after.json --markdown diff.md
 ```
 
-You get the before/after score and exactly which findings were fixed. That `diff.md` is the artefact worth putting in the repo (with a real run's numbers).
+You get the before/after score and exactly which findings were fixed. If the command says that the reports cannot be compared, or that something is not verified, repeat the audit with the same options and read its errors: do not edit the JSON. That `diff.md` is the artefact worth showing (with a real run's numbers). It names real resources, and Git ignores it: remove account IDs and bucket names before publishing it.
 
 ## 7. Tear down
 

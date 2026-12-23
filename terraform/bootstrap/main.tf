@@ -33,7 +33,7 @@ resource "aws_iam_openid_connect_provider" "github" {
 }
 
 # Policy di trust: il ruolo puo' essere assunto solo da token OIDC emessi per il
-# tuo repository (qualsiasi branch). Restringi con un ref specifico se vuoi.
+# tuo repository e per un solo branch (allowed_branch, default main).
 data "aws_iam_policy_document" "trust" {
   statement {
     effect  = "Allow"
