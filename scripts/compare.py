@@ -13,8 +13,10 @@ Uso:
 
 import argparse
 import json
+import os
 import re
 import sys
+import tempfile
 from collections import defaultdict
 
 SEVERITIES = ["critical", "high", "medium", "low", "info"]
@@ -68,21 +70,25 @@ def _comparable(value):
     return sorted(map(str, value)) if isinstance(value, list) else str(value)
 
 
-def scope_inconsistent(before, after):
-    """Campi di scope presenti da un lato e assenti dall'altro: i due report non sono stati
-    prodotti con lo stesso perimetro, quindi una differenza non e' verificabile."""
-    return [f for f in SCOPE_FIELDS if (before.get(f) is None) != (after.get(f) is None)]
+def scope_missing(report, field):
+    """True se il report non dice con che perimetro ha lavorato: chiave assente o vuota."""
+    value = report.get(field)
+    if field == "regions" and value == []:
+        # aws-security-audit scrive una lista vuota quando non controlla niente di regionale
+        return "ec2" in report["services"]
+    # "unknown" e' l'account scritto quando non lo si conosce (analisi dei log CloudTrail)
+    return value in (None, "", []) or (field == "account" and value == "unknown")
 
 
 def scope_problems(before, after):
-    """(campi diversi, campi che uno dei due non riporta). Con uno scope diverso un finding
-    sparisce perche' non e' stato cercato, non perche' e' stato corretto."""
+    """(campi diversi, campi che almeno uno dei due non riporta). Con uno scope diverso un finding
+    sparisce perche' non e' stato cercato, non perche' e' stato corretto; se lo scope manca,
+    anche da tutti e due i lati, non si puo' sapere quale dei due casi sia."""
     different, unknown = [], []
     for field in SCOPE_FIELDS:
-        values = [before.get(field), after.get(field)]
-        if None in values:
+        if scope_missing(before, field) or scope_missing(after, field):
             unknown.append(field)
-        elif _comparable(values[0]) != _comparable(values[1]):
+        elif _comparable(before[field]) != _comparable(after[field]):
             different.append(field)
     return different, unknown
 
@@ -134,16 +140,24 @@ def compare(before, after):
                     still.append(item)
         gone += old
         new += now
-    # se la seconda scansione ha avuto errori, o i due report non coprono lo stesso perimetro,
+    # se la seconda scansione ha avuto errori, o non si sa se il perimetro e' lo stesso,
     # "non c'e' piu'" non vuol dire "corretto"
-    incomplete = bool(after.get("errors")) or bool(scope_inconsistent(before, after))
-    fixed, not_verified = ([], gone) if incomplete else (gone, [])
+    reasons = []
+    if after["errors"]:
+        reasons.append("the later scan had errors")
+    unknown = scope_problems(before, after)[1]
+    if unknown:
+        reasons.append(f"the reports do not both record their scope ({', '.join(unknown)})")
+    fixed, not_verified = ([], gone) if reasons else (gone, [])
     return {
         "before_score": before["risk_score"],
         "after_score": after["risk_score"],
         "before_rating": before.get("risk_rating", "?"),
         "after_rating": after.get("risk_rating", "?"),
         "fixed": fixed, "still_present": still, "new": new, "not_verified": not_verified,
+        "reasons": reasons,
+        # al contrario, cio' che la prima scansione ha saltato puo' sembrare nuovo
+        "first_incomplete": bool(before["errors"]),
     }
 
 
@@ -154,6 +168,16 @@ def severity_counts(findings):
         if sev in counts:
             counts[sev] += 1
     return counts
+
+
+def notes(result):
+    """Perche' il confronto non prova tutto, con la causa vera."""
+    lines = []
+    if result["reasons"]:
+        lines.append(f"Nothing can be called fixed: {' and '.join(result['reasons'])}.")
+    if result["first_incomplete"]:
+        lines.append("The earlier scan had errors: what looks new may have been there already.")
+    return lines
 
 
 def render_text(result):
@@ -168,6 +192,7 @@ def render_text(result):
     lines.append(f"New:           {len(result['new'])}")
     if result["not_verified"]:
         lines.append(f"Not verified:  {len(result['not_verified'])}")
+    lines += [""] * bool(result["reasons"] or result["first_incomplete"]) + notes(result)
 
     for label, findings in (("FIXED", result["fixed"]), ("STILL PRESENT", result["still_present"]),
                             ("NEW", result["new"]), ("NOT VERIFIED", result["not_verified"])):
@@ -198,9 +223,11 @@ def render_markdown(result):
              f"- Fixed: {len(result['fixed'])}",
              f"- Still present: {len(result['still_present'])}",
              f"- New: {len(result['new'])}", ""]
+    for note in notes(result):
+        lines += [note, ""]
     sections = [("Fixed", result["fixed"]), ("Still present", result["still_present"]), ("New", result["new"])]
     if result["not_verified"]:
-        lines.insert(-1, f"- Not verified, because the later scan had errors: {len(result['not_verified'])}")
+        lines.insert(lines.index(f"- New: {len(result['new'])}") + 1, f"- Not verified: {len(result['not_verified'])}")
         sections.append(("Not verified", result["not_verified"]))
     for label, findings in sections:
         lines += [f"## {label} ({len(findings)})", ""]
@@ -218,6 +245,27 @@ def render_markdown(result):
     return "\n".join(lines) + "\n"
 
 
+def same_file(one, other):
+    """Lo stesso file, anche se scritto in un altro modo o raggiunto da un link."""
+    try:
+        return os.path.samefile(one, other)
+    except OSError:
+        return os.path.realpath(one) == os.path.realpath(other)
+
+
+def write_private(path, text):
+    """Scrive in un file temporaneo accanto (0600, il diff nomina risorse vere) e lo mette al
+    posto solo quando e' completo: se qualcosa va storto resta il file di prima."""
+    handle, temporary = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".compare-")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            out.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Compare two aws-security-audit JSON reports.")
     parser.add_argument("before", help="the earlier report (JSON)")
@@ -230,9 +278,12 @@ def build_parser():
 
 def main(argv=None, out=sys.stdout, err=sys.stderr):
     """Codici di uscita: 0 ok, 1 nuovi findings con --fail-on-new, 2 report illeggibile,
-    incompleto o non confrontabile, 3 audit incompleto (errori nel secondo report o perimetro
-    incoerente), quindi le differenze non sono verificabili."""
+    incompleto o non confrontabile, oppure --markdown che non si puo' scrivere, 3 audit incompleto
+    (errori in uno dei due report o perimetro non dichiarato): non tutto e' verificabile."""
     args = build_parser().parse_args(argv)
+    if args.markdown and any(same_file(args.markdown, name) for name in (args.before, args.after)):
+        print(f"Error: refusing to overwrite {args.markdown}: it is one of the two reports", file=err)
+        return 2
     try:
         before, after = load(args.before), load(args.after)
     except (OSError, ValueError) as exc:
@@ -243,13 +294,9 @@ def main(argv=None, out=sys.stdout, err=sys.stderr):
     if different:
         print(f"Error: the two reports cannot be compared: different {', '.join(different)}", file=err)
         return 2
-    inconsistent = scope_inconsistent(before, after)
-    symmetric = [f for f in unknown if f not in inconsistent]
-    if inconsistent:
-        print(f"[!] the two reports do not cover the same scope ({', '.join(inconsistent)}): "
-              f"differences there cannot be verified.", file=err)
-    if symmetric:
-        print(f"[!] The reports do not record {', '.join(symmetric)}: check that both scans used the same.", file=err)
+    if unknown:
+        print(f"[!] The reports do not both record their scope ({', '.join(unknown)}): "
+              f"nothing can be called fixed.", file=err)
     for name, data in ((args.before, before), (args.after, after)):
         if data["errors"]:
             print(f"[!] {name}: {len(data['errors'])} check(s) failed, so findings may be missing.", file=err)
@@ -257,9 +304,10 @@ def main(argv=None, out=sys.stdout, err=sys.stderr):
     result = compare(before, after)
     out.write(render_text(result))
     if args.markdown:
+        if os.path.isfile(args.markdown):
+            print(f"[*] {args.markdown} exists: replacing it", file=err)
         try:
-            with open(args.markdown, "w", encoding="utf-8") as handle:
-                handle.write(render_markdown(result))
+            write_private(args.markdown, render_markdown(result))
         except OSError as exc:
             print(f"Error: cannot write {args.markdown}: {exc}", file=err)
             return 2
@@ -268,7 +316,7 @@ def main(argv=None, out=sys.stdout, err=sys.stderr):
     if args.fail_on_new and result["new"]:
         print(f"[!] {len(result['new'])} new finding(s) appeared.", file=err)
         return 1
-    return 3 if (after["errors"] or inconsistent) else 0
+    return 3 if (result["reasons"] or result["first_incomplete"]) else 0
 
 
 if __name__ == "__main__":

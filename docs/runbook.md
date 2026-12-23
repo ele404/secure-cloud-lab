@@ -65,7 +65,7 @@ The SSH and bucket findings are gone. The account-level Block Public Access find
 python3 /path/to/secure-cloud-lab/scripts/compare.py before.json after.json --markdown diff.md
 ```
 
-You get the before/after score and exactly which findings were fixed. If the command says that the reports cannot be compared, or that something is not verified, repeat the audit with the same options and read its errors: do not edit the JSON. That `diff.md` is the artefact worth showing (with a real run's numbers). It names real resources, and Git ignores it: remove account IDs and bucket names before publishing it.
+You get the before/after score and exactly which findings were fixed. If the command says that the reports cannot be compared, or that something is not verified, repeat the audit with the same options and an up to date aws-security-audit, and read its errors: do not edit the JSON. That `diff.md` is the artefact worth showing (with a real run's numbers). It names real resources, and Git ignores it: remove account IDs and bucket names before publishing it.
 
 ## 7. Tear down
 

@@ -12,8 +12,9 @@ import compare  # noqa: E402
 
 
 def report(score, rating, findings, **extra):
-    return {"risk_score": score, "risk_rating": rating, "findings": findings,
-            "services": ["s3", "ec2", "iam"], "errors": [], **extra}
+    # uno scope completo, come lo scrive aws-security-audit
+    return {"risk_score": score, "risk_rating": rating, "findings": findings, "account": "111122223333",
+            "services": ["s3", "ec2", "iam"], "regions": ["eu-west-1"], "min_severity": "INFO", "errors": [], **extra}
 
 
 def finding(service, resource, severity, title, region="global"):
@@ -167,12 +168,15 @@ class MalformedInputTests(unittest.TestCase):
                     self.assertIn("cannot be compared", err)
                     self.assertIn(next(iter(change)), err)
 
-    def test_older_report_without_regions_gets_a_note(self):
+    def test_older_report_without_regions_is_readable_but_proves_nothing(self):
+        # il formato storico si legge ancora, ma non dice dove si e' cercato
+        old = {k: v for k, v in BEFORE.items() if k not in ("regions", "min_severity")}
         with tempfile.TemporaryDirectory() as folder:
-            path = self.write(folder, "b.json", {**BEFORE, "account": "111122223333"})
-            code, _out, err = self.run_main([path, path])
-        self.assertEqual(code, 0)
-        self.assertIn("do not record regions, min_severity", err)
+            path = self.write(folder, "b.json", old)
+            code, out, err = self.run_main([path, path])
+        self.assertEqual(code, 3)
+        self.assertIn("Still present: 3", out)
+        self.assertIn("regions, min_severity", err)
 
     def test_later_scan_with_errors_proves_nothing_fixed(self):
         after = report(0, "Clean", [], errors=["ec2:DescribeSecurityGroups in eu-west-1: AccessDenied"])

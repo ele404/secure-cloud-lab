@@ -69,7 +69,10 @@ That is the real output of the whole loop (apply, audit, fix, audit, compare) ru
 
 - a report that is incomplete or malformed (no list of findings, no score, no record of which services were checked or which checks failed) is refused with exit code 2;
 - so are two reports with a different account, services, regions or severity filter;
-- if the later scan had errors, what disappeared is listed as **not verified** instead of fixed, and the exit code is 3.
+- if the later scan had errors, or either report does not say which account, regions or severity filter it used, what disappeared is listed as **not verified** instead of fixed, and the exit code is 3. Reports written by older versions of aws-security-audit have no regions or filter: they can still be read, but they prove nothing fixed. Neither do two CloudTrail-only reports, which do not know the account;
+- if the earlier scan had errors, the output warns that what looks new may have been there already, and the exit code is 3 too.
+
+`--markdown` never overwrites one of the two reports, however the path is written. The diff is created readable only by you, because it names real resources.
 
 ## Cost and safety
 
