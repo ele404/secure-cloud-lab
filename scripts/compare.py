@@ -33,6 +33,14 @@ def problem(data):
         if not isinstance(item, dict) or not all(
                 isinstance(item.get(k), str) and item[k] for k in ("service", "resource", "severity", "title")):
             return f"finding {number} has no service, resource, severity or title"
+        # severity deve essere una gravita' nota (maiuscole accettate); una "typo" non deve
+        # passare e poi sparire dai conteggi
+        if item["severity"].lower() not in SEVERITIES:
+            return f"finding {number} has an unknown severity '{item['severity']}'"
+        # region, se presente, deve essere testuale: un valore nullo o numerico mandava in
+        # errore la stampa
+        if "region" in item and not isinstance(item["region"], str):
+            return f"finding {number} has a non-text region"
     score = data.get("risk_score")
     if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 100:
         return "no risk_score between 0 and 100"
@@ -58,6 +66,12 @@ SCOPE_FIELDS = ("account", "services", "regions", "min_severity")
 
 def _comparable(value):
     return sorted(map(str, value)) if isinstance(value, list) else str(value)
+
+
+def scope_inconsistent(before, after):
+    """Campi di scope presenti da un lato e assenti dall'altro: i due report non sono stati
+    prodotti con lo stesso perimetro, quindi una differenza non e' verificabile."""
+    return [f for f in SCOPE_FIELDS if (before.get(f) is None) != (after.get(f) is None)]
 
 
 def scope_problems(before, after):
@@ -120,8 +134,9 @@ def compare(before, after):
                     still.append(item)
         gone += old
         new += now
-    # se la seconda scansione ha avuto errori, "non c'e' piu'" non vuol dire "corretto"
-    incomplete = bool(after.get("errors"))
+    # se la seconda scansione ha avuto errori, o i due report non coprono lo stesso perimetro,
+    # "non c'e' piu'" non vuol dire "corretto"
+    incomplete = bool(after.get("errors")) or bool(scope_inconsistent(before, after))
     fixed, not_verified = ([], gone) if incomplete else (gone, [])
     return {
         "before_score": before["risk_score"],
@@ -215,7 +230,8 @@ def build_parser():
 
 def main(argv=None, out=sys.stdout, err=sys.stderr):
     """Codici di uscita: 0 ok, 1 nuovi findings con --fail-on-new, 2 report illeggibile,
-    incompleto o non confrontabile, 3 la seconda scansione ha avuto errori."""
+    incompleto o non confrontabile, 3 audit incompleto (errori nel secondo report o perimetro
+    incoerente), quindi le differenze non sono verificabili."""
     args = build_parser().parse_args(argv)
     try:
         before, after = load(args.before), load(args.after)
@@ -227,8 +243,13 @@ def main(argv=None, out=sys.stdout, err=sys.stderr):
     if different:
         print(f"Error: the two reports cannot be compared: different {', '.join(different)}", file=err)
         return 2
-    if unknown:
-        print(f"[!] The reports do not record {', '.join(unknown)}: check that both scans used the same.", file=err)
+    inconsistent = scope_inconsistent(before, after)
+    symmetric = [f for f in unknown if f not in inconsistent]
+    if inconsistent:
+        print(f"[!] the two reports do not cover the same scope ({', '.join(inconsistent)}): "
+              f"differences there cannot be verified.", file=err)
+    if symmetric:
+        print(f"[!] The reports do not record {', '.join(symmetric)}: check that both scans used the same.", file=err)
     for name, data in ((args.before, before), (args.after, after)):
         if data["errors"]:
             print(f"[!] {name}: {len(data['errors'])} check(s) failed, so findings may be missing.", file=err)
@@ -247,7 +268,7 @@ def main(argv=None, out=sys.stdout, err=sys.stderr):
     if args.fail_on_new and result["new"]:
         print(f"[!] {len(result['new'])} new finding(s) appeared.", file=err)
         return 1
-    return 3 if after["errors"] else 0
+    return 3 if (after["errors"] or inconsistent) else 0
 
 
 if __name__ == "__main__":

@@ -98,7 +98,10 @@ jobs:
           set -e
           echo "aws-security-audit exit code: $code"
           case "$code" in 0|1|3) ;; *) exit "$code" ;; esac
-          python scripts/ci_summary.py audit-report.json
+          # --strict: se alcuni controlli non sono riusciti il job diventa rosso, cosi' una CI
+          # verde non viene scambiata per copertura completa. Togli --strict se per il tuo lab
+          # un audit parziale (p.es. qualche AccessDenied) e' accettabile.
+          python scripts/ci_summary.py --strict audit-report.json
 
       - name: Upload the report
         # Gli artefatti di un repo pubblico li scarica chiunque abbia un account GitHub, e
